@@ -465,16 +465,26 @@ class FakeTlsStream:
         return chunk
 
     async def _read_record_chunk(self) -> bytes:
-        """Return at most one record's worth of bytes; handles fragments."""
+        """Return at most one record's worth of bytes; handles fragments.
+
+        EOF exactly between records is a clean disconnect and yields ``b""``.
+        EOF in the middle of a record raises ``IncompleteReadError`` so a
+        truncated stream is not mistaken for a normal close.
+        """
         if self._record_left > 0:
             chunk = await self._reader.read(self._record_left)
             if not chunk:
-                return b""
+                raise asyncio.IncompleteReadError(b"", self._record_left)
             self._record_left -= len(chunk)
             return chunk
 
         while True:
-            header = await self._reader.readexactly(5)
+            try:
+                header = await self._reader.readexactly(5)
+            except asyncio.IncompleteReadError as exc:
+                if exc.partial:
+                    raise
+                return b""
             rec_type = header[0]
             rec_len = struct.unpack(">H", header[3:5])[0]
 
@@ -487,8 +497,8 @@ class FakeTlsStream:
                 return b""
 
             chunk = await self._reader.read(min(rec_len, 65536))
-            if not chunk:
-                return b""
+            if not chunk and rec_len:
+                raise asyncio.IncompleteReadError(b"", rec_len)
             remaining = rec_len - len(chunk)
             if remaining > 0:
                 self._record_left = remaining
